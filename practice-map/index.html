@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>위드원 실습처 찾기</title>
+  <script src="https://dapi.kakao.com/v2/maps/sdk.js?appkey=886eed9fc9702facec7ed635617c9bd2&libraries=services&autoload=false"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="./data.js"></script>
+  <style>
+    body { margin:0; font-family: Arial, sans-serif; }
+    .wrap { display:flex; height:100vh; }
+    .sidebar { width:410px; padding:20px; box-sizing:border-box; border-right:1px solid #ddd; overflow-y:auto; }
+    #map { width: calc(100vw - 410px); height:100vh; background:#f5f5f5; }
+    input, select, textarea { width:100%; padding:12px; box-sizing:border-box; margin-bottom:10px; font-family:inherit; }
+    button { width:100%; padding:12px; background:#222; color:white; border:none; cursor:pointer; margin-bottom:10px; }
+    .small { font-size:12px; color:#666; line-height:1.5; }
+    .item { border-bottom:1px solid #ddd; padding:14px 0; line-height:1.55; }
+    .item strong { display:block; margin-bottom:4px; font-size:16px; }
+    .badge { display:inline-block; font-size:12px; padding:2px 6px; background:#eee; border-radius:10px; margin-right:4px; }
+    .badge.weekend { background:#d9f7df; color:#137333; font-weight:bold; }
+    .badge.shared { background:#e8f0fe; color:#0b57d0; }
+    .distance { color:#0b57d0; font-weight:bold; }
+    .mini-btn { width:auto; padding:7px 10px; margin:8px 6px 8px 0; border-radius:6px; font-size:12px; }
+    .weekend-on { background:#137333; }
+    .weekend-off { background:#777; }
+    textarea { min-height:78px; resize:vertical; background:#fffdf2; }
+    .loadMore { margin-top:15px; background:#0b57d0; }
+    .save-status { font-size:11px; color:#666; margin-top:-6px; margin-bottom:8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="sidebar" id="sidebar">
+      <h2>위드원 실습처 찾기</h2>
+      <input id="addressInput" type="text" placeholder="예) 방학역 / 서울 도봉구 도봉로 684">
+      <select id="weekendFilter" onchange="applySavedFilter()">
+        <option value="all">전체 실습처</option>
+        <option value="weekend">주말 가능 표시한 곳만 보기</option>
+      </select>
+      <button onclick="searchAddress()">가까운 실습처 찾기</button>
+      <p class="small">
+        현재 엑셀 데이터 기준 <b id="countText"></b>개 기관을 연결했습니다.<br>
+        <span id="dbStatus">공유 메모 DB 연결 준비 중...</span>
+      </p>
+      <h3>가까운 실습처</h3>
+      <div id="resultList">주소를 검색하면 가까운 실습처가 표시됩니다.</div>
+    </div>
+    <div id="map"></div>
+  </div>
+
+<script>
+const SUPABASE_URL = "https://xpoxuykzqgyosxghtogt.supabase.co";
+const SUPABASE_KEY = "sb_publishable_wK55eEwwXzGW5sWXmVPNLg_97JPI6fI";
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+let map;
+let geocoder;
+let studentMarker = null;
+let placeMarkers = [];
+let allResults = [];
+let shownCount = 0;
+const PAGE_SIZE = 20;
+
+const coordCache = JSON.parse(localStorage.getItem("practicePlaceCoords") || "{}");
+let adminData = {};
+let saveTimers = {};
+
+document.getElementById("countText").innerText = PRACTICE_PLACES.length.toLocaleString();
+
+function placeKey(p) {
+  return `${p.name}|${p.address}|${p.tel || ""}`;
+}
+
+function getAdmin(p) {
+  return adminData[placeKey(p)] || { weekend:false, memo:"", updated_at:null };
+}
+
+function saveCache() {
+  localStorage.setItem("practicePlaceCoords", JSON.stringify(coordCache));
+}
+
+async function loadSharedAdminData() {
+  document.getElementById("dbStatus").innerText = "공유 메모 DB에서 불러오는 중...";
+  const { data, error } = await db
+    .from("practice_notes")
+    .select("institution_key, weekend_available, memo, updated_at");
+
+  if (error) {
+    console.error(error);
+    document.getElementById("dbStatus").innerText = "공유 DB 연결 실패: Supabase 정책/RLS를 확인해주세요.";
+    return;
+  }
+
+  adminData = {};
+  (data || []).forEach(row => {
+    adminData[row.institution_key] = {
+      weekend: !!row.weekend_available,
+      memo: row.memo || "",
+      updated_at: row.updated_at || null
+    };
+  });
+  document.getElementById("dbStatus").innerText = `공유 메모 DB 연결됨 / 저장된 메모 ${Object.keys(adminData).length}개`;
+}
+
+async function upsertAdminByKey(key) {
+  const current = adminData[key] || { weekend:false, memo:"" };
+  const { error } = await db
+    .from("practice_notes")
+    .upsert({
+      institution_key: key,
+      weekend_available: !!current.weekend,
+      memo: current.memo || "",
+      updated_at: new Date().toISOString()
+    }, { onConflict: "institution_key" });
+
+  if (error) {
+    console.error(error);
+    alert("공유 저장 실패: Supabase 설정을 확인해주세요.");
+    return false;
+  }
+  adminData[key].updated_at = new Date().toISOString();
+  return true;
+}
+
+function encodedKey(key) {
+  return encodeURIComponent(key);
+}
+
+function decodedKey(key) {
+  return decodeURIComponent(key);
+}
+
+kakao.maps.load(function () {
+  const mapContainer = document.getElementById('map');
+  const mapOption = {
+    center: new kakao.maps.LatLng(37.6688, 127.0466),
+    level: 5
+  };
+  map = new kakao.maps.Map(mapContainer, mapOption);
+  geocoder = new kakao.maps.services.Geocoder();
+});
+
+loadSharedAdminData();
+
+function distanceKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const dLat = (lat2-lat1) * Math.PI / 180;
+  const dLon = (lon2-lon1) * Math.PI / 180;
+  const a =
+    Math.sin(dLat/2) * Math.sin(dLat/2) +
+    Math.cos(lat1*Math.PI/180) * Math.cos(lat2*Math.PI/180) *
+    Math.sin(dLon/2) * Math.sin(dLon/2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+function geocode(address) {
+  return new Promise((resolve) => {
+    if (coordCache[address]) {
+      resolve(coordCache[address]);
+      return;
+    }
+    geocoder.addressSearch(address, function(result, status) {
+      if (status === kakao.maps.services.Status.OK) {
+        const coords = { lat: Number(result[0].y), lng: Number(result[0].x) };
+        coordCache[address] = coords;
+        saveCache();
+        resolve(coords);
+      } else {
+        resolve(null);
+      }
+    });
+  });
+}
+
+function keywordFilter(address) {
+  const text = address.replace(/서울특별시/g,"서울").replace(/경기도/g,"경기").replace(/\s+/g, " ");
+  const parts = text.split(" ").filter(Boolean);
+  const candidates = PRACTICE_PLACES.filter(p => {
+    const target = `${p.sido} ${p.sigungu} ${p.address}`;
+    return parts.some(part => part.length >= 2 && target.includes(part));
+  });
+  if (candidates.length >= 50) return candidates.slice(0, 500);
+
+  return PRACTICE_PLACES.filter(p => {
+    const target = `${p.sido} ${p.sigungu} ${p.address}`;
+    return parts.some(part => part.length >= 2 && target.includes(part.slice(0,2)));
+  }).slice(0, 500);
+}
+
+function clearPlaceMarkers() {
+  placeMarkers.forEach(m => m.setMap(null));
+  placeMarkers = [];
+}
+
+function visibleResults() {
+  const filter = document.getElementById("weekendFilter").value;
+  if (filter === "weekend") {
+    return allResults.filter(p => getAdmin(p).weekend);
+  }
+  return allResults;
+}
+
+function applySavedFilter() {
+  shownCount = PAGE_SIZE;
+  renderResults();
+}
+
+async function toggleWeekendByKey(encoded) {
+  const key = decodedKey(encoded);
+  const p = allResults.find(x => placeKey(x) === key);
+  if (!p) return;
+
+  adminData[key] = getAdmin(p);
+  adminData[key].weekend = !adminData[key].weekend;
+  renderResults();
+
+  const ok = await upsertAdminByKey(key);
+  if (ok) renderResults();
+}
+
+function saveMemoByKey(encoded, value) {
+  const key = decodedKey(encoded);
+  const p = allResults.find(x => placeKey(x) === key);
+  if (!p) return;
+
+  adminData[key] = getAdmin(p);
+  adminData[key].memo = value;
+
+  const statusId = "status-" + btoa(unescape(encodeURIComponent(key))).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+  const statusEl = document.getElementById(statusId);
+  if (statusEl) statusEl.innerText = "저장 대기 중...";
+
+  clearTimeout(saveTimers[key]);
+  saveTimers[key] = setTimeout(async () => {
+    const ok = await upsertAdminByKey(key);
+    if (statusEl) statusEl.innerText = ok ? "공유 저장 완료" : "저장 실패";
+  }, 700);
+}
+
+function renderMarkers(list) {
+  clearPlaceMarkers();
+  if (!list.length) return;
+
+  const bounds = new kakao.maps.LatLngBounds();
+  if (studentMarker) bounds.extend(studentMarker.getPosition());
+
+  list.slice(0, shownCount).forEach((p) => {
+    const pos = new kakao.maps.LatLng(p.lat, p.lng);
+    bounds.extend(pos);
+    const marker = new kakao.maps.Marker({ map, position: pos });
+    placeMarkers.push(marker);
+  });
+
+  if (placeMarkers.length > 0) map.setBounds(bounds);
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatDate(value) {
+  if (!value) return "";
+  try {
+    const d = new Date(value);
+    return d.toLocaleString("ko-KR", { month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit" });
+  } catch(e) {
+    return "";
+  }
+}
+
+function statusIdForKey(key) {
+  return "status-" + btoa(unescape(encodeURIComponent(key))).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function renderResults() {
+  const list = visibleResults();
+  const shown = list.slice(0, shownCount);
+  renderMarkers(shown);
+
+  if (!list.length) {
+    document.getElementById('resultList').innerHTML = "조건에 맞는 실습처가 없습니다.";
+    return;
+  }
+
+  document.getElementById('resultList').innerHTML = shown.map((p, idx) => {
+    const admin = getAdmin(p);
+    const key = placeKey(p);
+    const encoded = encodedKey(key);
+    const statusId = statusIdForKey(key);
+    return `
+      <div class="item">
+        <strong>${idx+1}. ${escapeHtml(p.name)}</strong>
+        <span class="distance">${p.distance.toFixed(1)}km</span>
+        <span class="badge">${escapeHtml(p.status || "상태없음")}</span>
+        <span class="badge">${escapeHtml(p.type || "분류없음")}</span>
+        ${admin.weekend ? `<span class="badge weekend">주말 가능</span>` : ``}
+        ${admin.memo ? `<span class="badge shared">메모 있음</span>` : ``}<br>
+        주소: ${escapeHtml(p.address)}<br>
+        전화: ${escapeHtml(p.tel || "-")}<br>
+        실습비: ${p.fee ? p.fee.toLocaleString() + "원" : "-"}<br>
+        유효기간: ${escapeHtml(p.valid || "-")}<br>
+        <button class="mini-btn ${admin.weekend ? "weekend-on" : "weekend-off"}" onclick="toggleWeekendByKey('${encoded}')">
+          ${admin.weekend ? "✓ 주말 가능 표시됨" : "+ 주말 가능 표시"}
+        </button>
+        <textarea placeholder="특이사항 메모 예) 6/5 전화함, 올해 주말 마감, 내년 문의" oninput="saveMemoByKey('${encoded}', this.value)">${escapeHtml(admin.memo || "")}</textarea>
+        <div class="save-status" id="${statusId}">${admin.updated_at ? "마지막 공유 저장: " + formatDate(admin.updated_at) : "아직 공유 저장된 메모 없음"}</div>
+      </div>
+    `;
+  }).join("") + (shownCount < list.length ? `<button class="loadMore" onclick="loadMore()">더 보기 (${shownCount}/${list.length})</button>` : `<p class="small">검색된 실습처를 모두 표시했습니다. (${list.length}개)</p>`);
+}
+
+function loadMore() {
+  shownCount += PAGE_SIZE;
+  renderResults();
+}
+
+document.getElementById("sidebar").addEventListener("scroll", function() {
+  const sidebar = this;
+  if (sidebar.scrollTop + sidebar.clientHeight >= sidebar.scrollHeight - 80) {
+    const list = visibleResults();
+    if (shownCount < list.length) {
+      shownCount += PAGE_SIZE;
+      renderResults();
+    }
+  }
+});
+
+async function searchAddress() {
+  const address = document.getElementById('addressInput').value.trim();
+  if (!address) {
+    alert('주소를 입력해주세요.');
+    return;
+  }
+  if (!geocoder) {
+    alert('지도가 아직 준비 중입니다. 잠시 후 다시 눌러주세요.');
+    return;
+  }
+
+  await loadSharedAdminData();
+  document.getElementById('resultList').innerHTML = "검색 중입니다... 처음 검색은 조금 걸릴 수 있어요.";
+
+  const studentCoord = await geocode(address);
+  if (!studentCoord) {
+    alert('학생 주소를 찾을 수 없습니다. 예: 방학역, 서울 도봉구 도봉로 684 처럼 입력해보세요.');
+    document.getElementById('resultList').innerHTML = "주소를 다시 입력해주세요.";
+    return;
+  }
+
+  const studentLatLng = new kakao.maps.LatLng(studentCoord.lat, studentCoord.lng);
+  map.setCenter(studentLatLng);
+
+  if (studentMarker) studentMarker.setMap(null);
+  studentMarker = new kakao.maps.Marker({ map, position: studentLatLng });
+
+  const candidates = keywordFilter(address);
+  const results = [];
+
+  for (const place of candidates) {
+    const coord = await geocode(place.address);
+    if (!coord) continue;
+    const km = distanceKm(studentCoord.lat, studentCoord.lng, coord.lat, coord.lng);
+    results.push({ ...place, lat: coord.lat, lng: coord.lng, distance: km });
+    await new Promise(r => setTimeout(r, 60));
+  }
+
+  results.sort((a,b) => a.distance - b.distance);
+  allResults = results;
+  shownCount = PAGE_SIZE;
+  renderResults();
+}
+</script>
+</body>
+</html>
